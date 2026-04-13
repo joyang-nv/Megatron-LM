@@ -42,6 +42,20 @@ from megatron.core.utils import get_pg_rank, get_pg_size
 
 logger = logging.getLogger(__name__)
 
+
+def _ckpt_mem_mb() -> float:
+    """Return current process RSS in MiB for checkpoint memory debugging."""
+    try:
+        import psutil
+        return psutil.Process().memory_info().rss / 1024 ** 2
+    except Exception:
+        try:
+            import resource
+            return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+        except Exception:
+            return -1.0
+
+
 T = TypeVar('T', ShardedObject, ShardedTensor)
 
 
@@ -90,12 +104,40 @@ class FullyParallelSaveStrategyWrapper(AsyncSaveShardedStrategy):
             raise CheckpointingException(
                 f'Cannot apply async_save to non-async base strategy {self.base_strategy}'
             )
+        _rank = dist.get_rank() if dist.is_initialized() else 0
+        print(
+            f"[CKPT-MEM rank={_rank}] FullyParallelSaveStrategyWrapper.async_save start: "
+            f"RSS={_ckpt_mem_mb():.0f} MB",
+            flush=True,
+        )
         self.apply_saving_parallelization(sharded_state_dict)
+        print(
+            f"[CKPT-MEM rank={_rank}] FullyParallelSaveStrategyWrapper.async_save calling base: "
+            f"RSS={_ckpt_mem_mb():.0f} MB",
+            flush=True,
+        )
         return self.base_strategy.async_save(sharded_state_dict, checkpoint_dir)
 
     def save(self, sharded_state_dict: ShardedStateDict, checkpoint_dir: Path):
+        _rank = dist.get_rank() if dist.is_initialized() else 0
+        print(
+            f"[CKPT-MEM rank={_rank}] FullyParallelSaveStrategyWrapper.save start: "
+            f"RSS={_ckpt_mem_mb():.0f} MB",
+            flush=True,
+        )
         self.apply_saving_parallelization(sharded_state_dict)
-        return self.base_strategy.save(sharded_state_dict, checkpoint_dir)
+        print(
+            f"[CKPT-MEM rank={_rank}] FullyParallelSaveStrategyWrapper.save calling base: "
+            f"RSS={_ckpt_mem_mb():.0f} MB",
+            flush=True,
+        )
+        result = self.base_strategy.save(sharded_state_dict, checkpoint_dir)
+        print(
+            f"[CKPT-MEM rank={_rank}] FullyParallelSaveStrategyWrapper.save done: "
+            f"RSS={_ckpt_mem_mb():.0f} MB",
+            flush=True,
+        )
+        return result
 
     def apply_saving_parallelization(self, sharded_state_dict: ShardedStateDict) -> None:
         """Distributes the save across ranks by exchanging metadata.

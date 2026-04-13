@@ -52,6 +52,19 @@ from .validation import (
 logger = logging.getLogger(__name__)
 
 
+def _ckpt_mem_mb() -> float:
+    """Return current process RSS in MiB for checkpoint memory debugging."""
+    try:
+        import psutil
+        return psutil.Process().memory_info().rss / 1024 ** 2
+    except Exception:
+        try:
+            import resource
+            return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+        except Exception:
+            return -1.0
+
+
 # flat state dict with sharded objects without any data
 CkptShardedMetadata = Dict[str, Union[ShardedTensor, ShardedObject]]
 
@@ -373,7 +386,13 @@ def save(
             async request that should be scheduled by the caller of this function.
             None otherwise.
     """
-    if torch.distributed.get_rank() == 0:
+    _rank = torch.distributed.get_rank()
+    print(
+        f"[CKPT-MEM rank={_rank}] serialization.save start: RSS={_ckpt_mem_mb():.0f} MB "
+        f"checkpoint_dir={checkpoint_dir}",
+        flush=True,
+    )
+    if _rank == 0:
         if MultiStorageClientFeature.is_enabled():
             msc = MultiStorageClientFeature.import_package()
             checkpoint_dir_path = msc.Path(str(checkpoint_dir))
@@ -383,8 +402,7 @@ def save(
         if next(checkpoint_dir_path.iterdir(), None) is not None:
             # Don't throw exception here since this could cause a cascade of failures
             # without human intervention in cases where multiple jobs are queued up.
-            if torch.distributed.get_rank() == 0:
-                logger.warning("Overwriting old incomplete / corrupted checkpoint...")
+            logger.warning("Overwriting old incomplete / corrupted checkpoint...")
 
     if common_strategy is not None:
         raise NotImplementedError('The only supported common strategy is torch')
@@ -426,7 +444,17 @@ def save(
         torch.distributed.barrier()
 
     if not async_sharded_save:
+        print(
+            f"[CKPT-MEM rank={_rank}] serialization.save: calling sharded_strategy.save: "
+            f"RSS={_ckpt_mem_mb():.0f} MB",
+            flush=True,
+        )
         sharded_strategy.save(sharded_state_dict, checkpoint_dir)
+        print(
+            f"[CKPT-MEM rank={_rank}] serialization.save: sharded_strategy.save done: "
+            f"RSS={_ckpt_mem_mb():.0f} MB",
+            flush=True,
+        )
         metadata_finalize_fn()
         return None
 
@@ -434,6 +462,11 @@ def save(
         raise CheckpointingException(
             f'Cannot apply async_save to non-async strategy {sharded_strategy}'
         )
+    print(
+        f"[CKPT-MEM rank={_rank}] serialization.save: calling async_save: "
+        f"RSS={_ckpt_mem_mb():.0f} MB",
+        flush=True,
+    )
     async_request = sharded_strategy.async_save(sharded_state_dict, checkpoint_dir)
     async_request.finalize_fns.append(metadata_finalize_fn)
     return async_request

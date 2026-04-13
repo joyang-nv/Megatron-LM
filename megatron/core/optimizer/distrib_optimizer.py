@@ -7,6 +7,19 @@ import gc
 import itertools
 import logging
 from collections import ChainMap
+
+
+def _ckpt_mem_mb() -> float:
+    """Return current process RSS in MiB for checkpoint memory debugging."""
+    try:
+        import psutil
+        return psutil.Process().memory_info().rss / 1024 ** 2
+    except Exception:
+        try:
+            import resource
+            return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+        except Exception:
+            return -1.0
 from dataclasses import replace
 from logging import getLogger
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -1017,6 +1030,12 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         data_parallel_global_ranks = torch.distributed.get_process_group_ranks(data_parallel_group)
 
         # Collect param states.
+        # Memory-efficient restructuring: process one state key at a time so that
+        # local_shard + recv + cat for the current key can be freed before the next
+        # key is allocated.  Original code held all 3 keys' local_shards simultaneously
+        # (peak = 8×N/rank); this reduces peak to 6×N/rank (saves 2×N ≈ 30 GB/rank
+        # for a 30B model with TP=4 PP=2 DP=1).
+        _dp_zero_rank = torch.distributed.get_rank()
         state = {"buckets_coalesced": True}
         for gbuf_idx, gbuf_range_maps in enumerate(self.gbuf_ranges):
 
@@ -1025,97 +1044,133 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             assert len(gbuf_range_maps) == 1, "single dtype supported, for now."
             for dtype, gbuf_range_map_for_all_buckets in gbuf_range_maps.items():
                 buffer_numel_unpadded = self.buffers[gbuf_idx].numel_unpadded
-                # Create coalesced tensors for all state related to parameters in this buffer.
+
+                # Process state keys one at a time to minimise peak host memory.
+                # Each key's local_shard + recv + cat buffers are freed before the
+                # next key begins, so only (i+1) world_tensors coexist with one key's
+                # temporaries at any point.
                 world_tensors = {}
-                if data_parallel_rank == 0 or return_on_all_ranks:
-                    world_tensors = {
-                        key: torch.zeros(
+                _numel_gb = buffer_numel_unpadded * 4 / 1024**3
+                print(
+                    f"[CKPT-MEM rank={_dp_zero_rank}] get_parameter_state_dp_zero "
+                    f"opt_id={id(self)} gbuf={gbuf_idx}/{len(self.gbuf_ranges)} "
+                    f"numel_unpadded={buffer_numel_unpadded} ({_numel_gb:.2f} GB fp32) "
+                    f"start: RSS={_ckpt_mem_mb():.0f} MB",
+                    flush=True,
+                )
+
+                for key in ("param", "exp_avg", "exp_avg_sq"):
+                    print(
+                        f"[CKPT-MEM rank={_dp_zero_rank}] key={key} before alloc world_tensor: "
+                        f"RSS={_ckpt_mem_mb():.0f} MB",
+                        flush=True,
+                    )
+
+                    if data_parallel_rank == 0 or return_on_all_ranks:
+                        world_tensors[key] = torch.zeros(
                             (buffer_numel_unpadded,), dtype=torch.float32, device="cpu"
                         )
-                        for key in ("param", "exp_avg", "exp_avg_sq")
-                    }
-                    world_tensors["numel_unpadded"] = buffer_numel_unpadded
 
-                if not empty_data:
-                    offset_in_world_tensors = 0
-                    for bucket_idx, gbuf_range_map in enumerate(gbuf_range_map_for_all_buckets):
+                    if not empty_data:
+                        offset_in_world_tensors = 0
+                        for bucket_idx, gbuf_range_map in enumerate(gbuf_range_map_for_all_buckets):
 
-                        # Compute local DP contiguous shard's size.
-                        gbuf_world_numel = (
-                            self.buffers[gbuf_idx].buckets[bucket_idx].grad_data.numel()
-                        )
-                        assert gbuf_world_numel % data_parallel_world_size == 0
-                        gbuf_local_numel = gbuf_world_numel // data_parallel_world_size
+                            # Compute local DP contiguous shard's size.
+                            gbuf_world_numel = (
+                                self.buffers[gbuf_idx].buckets[bucket_idx].grad_data.numel()
+                            )
+                            assert gbuf_world_numel % data_parallel_world_size == 0
+                            gbuf_local_numel = gbuf_world_numel // data_parallel_world_size
 
-                        gbuf_world_numel_unpadded = (
-                            self.buffers[gbuf_idx].buckets[bucket_idx].numel_unpadded
-                        )
-                        assert gbuf_world_numel_unpadded <= gbuf_world_numel
+                            gbuf_world_numel_unpadded = (
+                                self.buffers[gbuf_idx].buckets[bucket_idx].numel_unpadded
+                            )
+                            assert gbuf_world_numel_unpadded <= gbuf_world_numel
 
-                        local_shards = {
-                            key: torch.zeros((gbuf_local_numel,), dtype=torch.float32, device="cpu")
-                            for key in ("param", "exp_avg", "exp_avg_sq")
-                        }
+                            # Allocate local shard for this key only.
+                            local_shard = torch.zeros(
+                                (gbuf_local_numel,), dtype=torch.float32, device="cpu"
+                            )
 
-                        # Build contiguous DP rank shards (for param + optim states).
-                        for model_param, param_range_map in gbuf_range_map["param_map"].items():
-                            tensors = self._get_main_param_and_optimizer_states(model_param)
-
-                            # Copy states into contiguous shard.
-                            gbuf_local_start = param_range_map["gbuf_local"].start
-                            gbuf_local_end = param_range_map["gbuf_local"].end
-                            for key in local_shards:
-                                local_shards[key][gbuf_local_start:gbuf_local_end].data.copy_(
+                            # Build contiguous DP rank shard for this key.
+                            for model_param, param_range_map in gbuf_range_map["param_map"].items():
+                                tensors = self._get_main_param_and_optimizer_states(model_param)
+                                gbuf_local_start = param_range_map["gbuf_local"].start
+                                gbuf_local_end = param_range_map["gbuf_local"].end
+                                local_shard[gbuf_local_start:gbuf_local_end].data.copy_(
                                     tensors[key].detach().cpu()
                                 )
 
-                        # Gather contiguous shards on DP rank 0.
-                        for key, send_tensor in local_shards.items():
-
-                            # Gather tensor list.
-                            if data_parallel_rank == 0 or return_on_all_ranks:
-                                device = "cpu" if use_gloo_comm else torch.cuda.current_device()
-                                recv_tensors = [
-                                    torch.zeros(
-                                        (gbuf_local_numel,), dtype=torch.float32, device=device
+                            # Gather contiguous shard on DP rank 0.
+                            # Optimisation: with DP=1 there is no actual communication —
+                            # the local shard IS the world tensor shard.  Avoid allocating
+                            # recv_tensors and recv_tensors_concatenated (saves 2×shard_size
+                            # of temporary CPU memory per key per bucket).
+                            start = offset_in_world_tensors
+                            end = offset_in_world_tensors + gbuf_world_numel_unpadded
+                            if data_parallel_world_size == 1:
+                                if data_parallel_rank == 0 or return_on_all_ranks:
+                                    world_tensors[key][start:end].copy_(
+                                        local_shard[:gbuf_world_numel_unpadded]
                                     )
-                                    for _ in range(data_parallel_world_size)
-                                ]
+                                del local_shard
                             else:
-                                recv_tensors = None
+                                if data_parallel_rank == 0 or return_on_all_ranks:
+                                    device = "cpu" if use_gloo_comm else torch.cuda.current_device()
+                                    recv_tensors = [
+                                        torch.zeros(
+                                            (gbuf_local_numel,), dtype=torch.float32, device=device
+                                        )
+                                        for _ in range(data_parallel_world_size)
+                                    ]
+                                else:
+                                    recv_tensors = None
 
-                            # Gather.
-                            if not use_gloo_comm:
-                                send_tensor = send_tensor.cuda()
-                            if return_on_all_ranks:
-                                torch.distributed.all_gather(
-                                    recv_tensors, send_tensor, data_parallel_group
-                                )
-                            else:
-                                torch.distributed.gather(
-                                    send_tensor,
-                                    recv_tensors,
-                                    data_parallel_global_ranks[0],
-                                    data_parallel_group,
-                                )
-
-                            send_tensor = None  # allow mem deallocation
-
-                            # Concatenate.
-                            if data_parallel_rank == 0 or return_on_all_ranks:
+                                send_tensor = local_shard
                                 if not use_gloo_comm:
-                                    recv_tensors = [t.cpu() for t in recv_tensors]
-                                recv_tensors_concatenated = torch.cat(recv_tensors)
-                                # Copy this bucket's collected all-gather tensors into the right
-                                # place in the tensor for the buffer. The tensor for the buffer
-                                # gets rid of the padding between buckets.
-                                start = offset_in_world_tensors
-                                end = offset_in_world_tensors + gbuf_world_numel_unpadded
-                                world_tensors[key][start:end].copy_(
-                                    recv_tensors_concatenated[:gbuf_world_numel_unpadded]
-                                )
+                                    send_tensor = send_tensor.cuda()
+                                if return_on_all_ranks:
+                                    torch.distributed.all_gather(
+                                        recv_tensors, send_tensor, data_parallel_group
+                                    )
+                                else:
+                                    torch.distributed.gather(
+                                        send_tensor,
+                                        recv_tensors,
+                                        data_parallel_global_ranks[0],
+                                        data_parallel_group,
+                                    )
 
-                        offset_in_world_tensors += gbuf_world_numel_unpadded
+                                # Free local shard immediately after gather.
+                                del local_shard, send_tensor
+
+                                # Concatenate and copy into world tensor, then free temporaries.
+                                if data_parallel_rank == 0 or return_on_all_ranks:
+                                    if not use_gloo_comm:
+                                        recv_tensors = [t.cpu() for t in recv_tensors]
+                                    recv_tensors_concatenated = torch.cat(recv_tensors)
+                                    del recv_tensors
+                                    world_tensors[key][start:end].copy_(
+                                        recv_tensors_concatenated[:gbuf_world_numel_unpadded]
+                                    )
+                                    del recv_tensors_concatenated
+
+                            offset_in_world_tensors += gbuf_world_numel_unpadded
+
+                    print(
+                        f"[CKPT-MEM rank={_dp_zero_rank}] key={key} after gather+free: "
+                        f"RSS={_ckpt_mem_mb():.0f} MB",
+                        flush=True,
+                    )
+
+                if data_parallel_rank == 0 or return_on_all_ranks:
+                    world_tensors["numel_unpadded"] = buffer_numel_unpadded
+
+                print(
+                    f"[CKPT-MEM rank={_dp_zero_rank}] get_parameter_state_dp_zero "
+                    f"gbuf={gbuf_idx} done: RSS={_ckpt_mem_mb():.0f} MB",
+                    flush=True,
+                )
 
                 # Collect world state.
                 dtype_state[dtype] = world_tensors

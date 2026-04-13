@@ -48,6 +48,19 @@ except ImportError:
 _results_queue = None
 
 
+def _ckpt_mem_mb() -> float:
+    """Return current process RSS in MiB for checkpoint memory debugging."""
+    try:
+        import psutil
+        return psutil.Process().memory_info().rss / 1024 ** 2
+    except Exception:
+        try:
+            import resource
+            return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+        except Exception:
+            return -1.0
+
+
 def _get_write_results_queue():
     global _results_queue
     if _results_queue is None:
@@ -111,6 +124,11 @@ class FileSystemWriterAsync(FileSystemWriter):
 
         Returns: None, but stores the save plan in `self.write_buckets`
         """
+        _rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+        print(
+            f"[CKPT-MEM rank={_rank}] prepare_write_data start: RSS={_ckpt_mem_mb():.0f} MB",
+            flush=True,
+        )
         storage_plan: _StoragePrefix = plan.storage_data
         start = time()
         logger.debug(f"thread_count: {self.thread_count}, time: {start}")
@@ -187,6 +205,11 @@ class FileSystemWriterAsync(FileSystemWriter):
             self.results_queue = None
         end = time()
         logger.debug(f"D2H and push, time: {end - start}")
+        print(
+            f"[CKPT-MEM rank={_rank}] prepare_write_data done: RSS={_ckpt_mem_mb():.0f} MB "
+            f"({len(self.write_buckets)} write buckets)",
+            flush=True,
+        )
 
     def get_save_function_and_args(self) -> Tuple[Optional[Callable], Optional[Callable], List]:
         """
@@ -218,6 +241,11 @@ class FileSystemWriterAsync(FileSystemWriter):
                 save in a checkpoint.
             non_blocking (bool, optional): knob to enable pinned D2H memcpy. Default is True.
         """
+        _rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+        print(
+            f"[CKPT-MEM rank={_rank}] preload_tensors start: RSS={_ckpt_mem_mb():.0f} MB",
+            flush=True,
+        )
         result = []
 
         for bucket in write_buckets:
@@ -228,6 +256,10 @@ class FileSystemWriterAsync(FileSystemWriter):
             result.append((file_name, storage_key, (bytes_data, tensor_data)))
         if non_blocking:
             torch.cuda.synchronize()
+        print(
+            f"[CKPT-MEM rank={_rank}] preload_tensors done: RSS={_ckpt_mem_mb():.0f} MB",
+            flush=True,
+        )
         return result
 
     @staticmethod
@@ -455,6 +487,20 @@ class FileSystemWriterAsync(FileSystemWriter):
                     f" got {len(write_results)}. This probably indicates a worker failure."
                 )
             )
+        _rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+        print(
+            f"[CKPT-MEM rank={_rank}] retrieve_write_results: clearing write_buckets "
+            f"before: RSS={_ckpt_mem_mb():.0f} MB",
+            flush=True,
+        )
+        # Release CPU tensor references held by write_buckets so that memory can be
+        # reclaimed by the GC/allocator before the next checkpoint step.
+        self.write_buckets = None
+        print(
+            f"[CKPT-MEM rank={_rank}] retrieve_write_results: write_buckets cleared "
+            f"after: RSS={_ckpt_mem_mb():.0f} MB",
+            flush=True,
+        )
         return list(chain.from_iterable(write_results.values()))
 
     def prepare_decentralized_global_plan(self, local_plan: SavePlan) -> SavePlan:
